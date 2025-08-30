@@ -1,0 +1,462 @@
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: inline
+---
+
+
+```{r setup}
+
+pacman::p_load(dimensionsR)
+library(purrr)
+library(stringr)
+library(magrittr)
+library(dplyr)
+library(tidyr)
+library(tibble)
+
+```
+
+In this one I think I would:
+
+1. Search for all publications using category_for_2020 to filter by FOR code 39, and research_org_country_names to filter to Australia, 
+2. From that follow https://api-lab.dimensions.ai/cookbooks/2-publications/Extracting-authors-order.html?highlight=researchers to extract authors from the works
+3. From that for each unique author with an Australia affiliation identify all their publications (allows to compare across fields they publish in)
+4. Use something like https://api-lab.dimensions.ai/cookbooks/8-organizations/7-benchmarking-organizations.html?highlight=researchers to look at benchmarking
+5. Filter to only people who have published >5 outputs in edu (although try and capture if <5 is their only outputs, vs they have other fields)
+
+Note Dimensions applies FoR labels at the document and journal level, and these may not be what the output is classified as under the HERD/ERA process.
+
+Features of interest are, in the filtered data:
+
+1. What % of their outputs are Education
+2. What % of outputs have authors who are in Australia but not in the filtered author list (i.e., other fields)
+3. For each author, compute a 'career start' based on a weighted mean of their first five publications (weight to later), then compute H-index, etc., and sort by each start year (to see impact by career start)
+4. Overall what are the benchmarks
+5. If we can also see what organizational unit they are in (e.g., are they in a school of education or not?)
+6. If we can explore collaborations, and perhaps common citation patterns. 
+
+Dimensions sent some very helpful notes regarding mirroring of citation metrics:
+"It is possible to reproduce the table shown in the webapp (at this link you shared: Sign in - Dimensions ) by using the following query:
+
+search publications
+where category_for = "80010"
+  and research_org_countries.id = "AU"
+return researchers aggregate citations_total, citations_avg, rcr_avg, fcr_gavg
+limit 1000
+I have added a few more metrics after citations_total, citations_avg, which are described here: Publications — DSL 2.10 documentation
+
+There is a tutorial for calculating the H index of one researcher, which is here: Calculating the H-index of a researcher — API Lab - reusable notebooks for research data analytics - powered by Dimensions Analytics API . Unfortunately there is no easy way to calculate this for multiple users at once using the API.
+
+Getting all the publications for a group of researchers involves lots of calls to the API. Here is an approach that takes 100 researchers retrieved using a query like the one above and finds all their publications by iteratively querying the API Google Colab"
+
+They also stated that this exercise would be much easier using Dimensions data on Google Big Query (GBQ). 
+
+Dimensions subscription includes access via GBQ. However, the number of seats is limited. They should be managed by your library and you can check with your colleagues there if you qualify for GBQ access and/or if they can get you in contact with one one the exisiting GBQ users who may be able to assist you with this exercise.
+
+
+
+
+
+```{r dimensions}
+# Get the most recently modified file
+got_file <- list.files(here::here("data/"), full.names = TRUE) %>%
+  .[grep("for39_author_metrics_data", .)] %>%
+  fs::file_info() %>%
+  arrange(desc(modification_time)) %>%
+  slice(1) %>%
+  {if (nrow(.) == 1) .[['path']] else FALSE}
+
+
+if(!file.exists(here::here("data/for39_dataframe.rds"))){  
+token <- dimensionsR::dsAuth(key = Sys.getenv("DIMENSIONS_API"), verbose = T)
+  
+# https://app.dimensions.ai/analytics/publication/author/aggregated?or_facet_for=80010&or_facet_research_org_country=AU&api:aggr_research_org_country=AU
+
+#x <- paste0('search publications where (category_for_2020.name in ["39 Education"]) and research_org_country_names in ["Australia"] return publications[basics+extras+authors+concepts]')
+
+x <- paste0('search publications where (category_for_2020.name in ["39 Education"]) and research_org_country_names in ["Australia"] and year in [2010:2025] return publications[basics+extras+authors+concepts]')
+
+results_length <- dimensionsR::dsApiRequest(query = x, token = token, limit = 0, verbose = T)
+
+results_list <- dimensionsR::dsApiRequest(query = x, token = token, step = 200, limit = results_length$total_count, verbose = TRUE)
+
+x <- paste0('search publications where (category_for_2020.name in ["39 Education"]) and research_org_country_names in ["Australia"] and year in [1900:2009] return publications[basics+extras+authors+concepts]')
+
+
+results_length2 <- dimensionsR::dsApiRequest(query = x, token = token, limit = 0, verbose = T)
+
+results_list2 <- dimensionsR::dsApiRequest(query = x, token = token, step = 200, limit = results_length2$total_count, verbose = TRUE)
+
+
+# unlockBinding("dsApiRequest", asNamespace("dimensionsR"))
+# assign("dsApiRequest", dsApiRequest_withskip, envir = asNamespace("dimensionsR"))
+# results_list2 <- dsApiRequest_withskip(query = x, skip = 50000, token = token, step = 200, limit = results_length$total_count, verbose = TRUE)
+# dsApiRequest <- dimensionsR::dsApiRequest
+
+
+readr::write_rds(results_list, here::here("data",paste0(Sys.Date(),"_results_list.rds")))
+
+readr::write_rds(results_list2, here::here("data",paste0(Sys.Date(),"_results_list2.rds")))
+
+res <- do.call(c, list(results_list$data, results_list2$data))
+
+rm(results_list, results_list2, results_length, results_length2)
+
+for39 <- res %>%
+    map(~enframe(.x) %>% pivot_wider(.))
+
+for39 <- bind_rows(for39)
+
+for39 <- for39 %>%
+  mutate(altmetric = unlist(map(altmetric, ~ if(is.null(.x)) {
+    NA} else {unlist(.x)}
+    )))
+
+# Flatten and widen authors list
+flatten_authors <- function(authors_list) {
+    # Convert each author's metadata (named list) to a tibble
+    map_dfr(authors_list, ~ 
+              enframe(modify_if(.x, is.null, ~ NA)) %>% 
+              pivot_wider() )}
+
+for39 <- for39 %>%
+    mutate(authors = map(authors, flatten_authors))
+
+
+readr::write_rds(for39, here::here("data/for39_dataframe.rds"))
+
+rm(res)
+
+} else {
+  for39 <- readr::read_rds(here::here("data/for39_dataframe.rds"))
+}
+
+if(!is.character(got_file)){
+
+
+for39_authors <- for39 %>% 
+  pull(authors) %>%  # Extract the nested tibbles as a list
+  map_dfr(~ .x) %>% #merge into a df
+  unique() %>%
+  rowwise() %>%
+  mutate(across(
+        everything(),
+        ~ ifelse(any(is.null(.), is.null(unlist(.)), is.na(unlist(.)), length(.)==0, length(unlist(.))==0, unlist(.)==""), 
+        NA, 
+        .)))  %>% 
+  ungroup() %>%
+    unnest_wider(affiliations, names_sep = "_") %>% 
+    unique() %>%
+  dplyr::filter(affiliations_country == "Australia") %>%
+  mutate(
+    edu_unit = map_lgl(
+      raw_affiliation,
+      ~ any(str_detect(
+        string = .x,
+        pattern = regex("\\b(educat|learn|teach|edtech|instruction)", ignore_case = TRUE)
+      ))
+    )
+  )
+
+for39_authors <- for39_authors %>% 
+  group_by(researcher_id) %>% 
+  mutate(is_edu = if_else(any(edu_unit) & any(edu_unit==FALSE), "mixed", as.character(any(edu_unit)))) %>%
+  ungroup()
+
+readr::write_rds(for39_authors, here::here("data/for39_authorsdf.rds"))
+
+for39_authors_ids <- for39_authors %>%
+  select(researcher_id) %>%
+  unique()
+
+#for39_author_metrics_length <- dimensionsR::dsApiRequest(query = 'search researchers where id="ur.0741752037.82" return researchers', token = token, limit = 0, verbose = T)
+
+# Function to split into chunks of no more than 450 characters
+# chunk_ids <- function(ids, max_length = 450) {
+#   ids %>%
+#     str_c('"', ., '"') %>%  # Add quotes around each ID
+#     split(., ceiling(seq_along(.) / (max_length / str_length(.)[1]))) %>%  # Split into chunks
+#     map(~ str_c(., collapse = ", "))  # Collapse each chunk into a single string
+# }
+chunk_ids <- function(ids, max_length = 450) {
+  ids %>%
+    str_c('"', ., '"') %>%  # Add quotes around each ID
+    split(., ceiling(seq_along(.) / max_length )) %>%  # Split into chunks
+    map(~ str_c(., collapse = ", "))  # Collapse each chunk into a single string
+}
+
+
+# Process the researcher IDs and chunk them
+id_chunks <- for39_authors_ids %>%
+  select(researcher_id) %>%
+  na.omit() %>%
+  pull(researcher_id) %>%
+  chunk_ids(max_length = 450)
+
+
+# Generate queries for each chunk
+queries <- id_chunks %>%
+  map(~ glue::glue('search researchers where (id in [{.}]) return researchers[basics+extras]'))
+
+
+#for39_author_metrics_length <- map(queries, ~dimensionsR::dsApiRequest(query = ., token = token, limit = 0, verbose = T))
+
+for39_author_metrics_data <- map(queries, ~dimensionsR::dsApiRequest(query = ., token = token, verbose = T))
+
+for39_author_metrics_data <- for39_author_metrics_data %>%
+  map(.,~.x %>%
+        #purrr::flatten() %>%
+        magrittr::extract("data") %>% 
+        #unlist() %>% 
+        enframe() %>% 
+        unnest() %>%
+        unnest_wider(value, names_sep = "_")) %>%
+  bind_rows() 
+
+# for39_author_metrics_data <- for39_author_metrics_data %>%
+#   select(data) %>% 
+#   unnest_wider(data)
+for39_author_metrics_data <- for39_author_metrics_data %>%
+  dplyr::rename_with(~str_remove(., "value_"))
+
+rm(id_chunks, queries, for39_authors_ids, for39_authors)
+#now I want to take the list of authors, and for each one:
+#(1) count the n of pubs for each
+#(2) count total citations, and altmetrics; average; and h-index
+#(3) ideally extract unit from affiliation
+# Calculate count, citations sum, and h-index for each researcher
+
+new_metrics <- paste0("data/for39_author_metrics_data_",Sys.Date(),".rds")
+readr::write_rds(for39_author_metrics_data, here::here(new_metrics))
+
+#for39 <- readr::read_rds(here::here("data/for39_dataframe.rds"))
+#for39_author_metrics_data <- readr::read_rds(here::here(new_metrics))
+# 
+# ids <- for39_author_metrics_data %>% 
+#     select(id)
+
+for39_cut <- for39 %>% 
+  mutate(row_index = row_number()) %>%
+  #select(researchers, times_cited) %>%
+  unnest_longer(researchers) %>%
+  mutate(author_id = map_chr(researchers, "id")) %>%
+  mutate(times_cited = as.numeric(unlist(times_cited))) %>%
+  select(row_index, author_id, times_cited, altmetric, relative_citation_ratio) %>%
+  group_by(author_id) %>%
+  summarize(
+    count = dplyr::n_distinct(row_index),  # Number of unique rows per id
+    citations_total = sum(times_cited, na.rm = TRUE),  # Total citations
+    altmetric_total = sum(altmetric, na.rm=T),
+    altmetric_any = sum(!is.na(altmetric), na.rm=T),
+    relative_citation_ratio = list(relative_citation_ratio),
+    citation_list = list(times_cited),
+    h_index = {
+      sorted_citations <- sort(times_cited, decreasing = TRUE)
+      sum(sorted_citations >= seq_along(sorted_citations), na.rm=T)
+    },
+    .groups = "drop"
+  ) %>%
+  ungroup()
+
+rm(for39)
+gc()
+
+for39_author_metrics_data <- for39_author_metrics_data %>% 
+  left_join(for39_cut, by = c("id"="author_id"))
+
+for39_author_metrics_data <- for39_author_metrics_data %>%
+  mutate(
+    career_length = last_publication_year-first_publication_year,
+    for39_ratio = count/total_publications
+  )
+
+rm(for39_cut)
+#for39 <- readr::read_rds(here::here("data/for39_dataframe.rds"))
+#for39_author_metrics_data <- readr::read_rds(here::here(new_metrics))
+
+readr::write_rds(for39_author_metrics_data, here::here(new_metrics))
+  
+} else {
+  for39_author_metrics_data <- readr::read_rds(paste0(got_file))
+  for39_authors <- readr::read_rds(here::here("data/for39_authorsdf.rds"))
+
+}
+
+
+```
+
+
+```{r otherfields}
+
+got_file_other <- list.files(here::here("data/"), full.names = TRUE) %>%
+  .[grep("forother_author_metrics_data", .)] %>%
+  fs::file_info() %>%
+  arrange(desc(modification_time)) %>%
+  slice(1) %>%
+  {if (nrow(.) == 1) .[['path']] else FALSE}
+
+
+if(!is.character(got_file_other)){  
+  
+token <- dimensionsR::dsAuth(key = Sys.getenv("DIMENSIONS_API"), verbose = T)
+
+for39_author_metrics_data <- for39_author_metrics_data %>%
+  unnest_wider(current_research_org, names_sep = "current_research_org_") 
+
+
+chunk_ids <- function(ids, max_length = 350) {
+    ids %>%
+        str_c('"', ., '"') %>%  # Add quotes around each ID
+        split(., ceiling(seq_along(.) / max_length )) %>%  # Split into chunks
+        map(~ str_c(., collapse = ", "))  # Collapse each chunk into a single string
+}
+
+
+# Process the researcher IDs and chunk them
+id_chunks <- for39_author_metrics_data %>%
+    dplyr::filter(total_publications >= 5 & 
+                      count >= 5 &
+                      career_length > 5 &
+                      for39_ratio > .05 &
+                      current_research_orgcurrent_research_org_country_name == "Australia"
+    ) 
+
+id_chunks <- id_chunks %>%
+    select(id) %>%
+    na.omit() %>%
+  unique() %>%
+    pull(id) %>%
+    chunk_ids(max_length = 370) 
+
+
+fors <- c("30 Agricultural, Veterinary and Food Sciences","31 Biological Sciences","32 Biomedical and Clinical Sciences","33 Built Environment and Design","34 Chemical Sciences","35 Commerce, Management, Tourism and Services","36 Creative Arts and Writing","37 Earth Sciences","38 Economics","40 Engineering","41 Environmental Sciences","42 Health Sciences","43 History, Heritage and Archaeology","44 Human Society","45 Indigenous Studies","46 Information and Computing Sciences","47 Language, Communication and Culture","48 Law and Legal Studies","49 Mathematical Sciences","50 Philosophy and Religious Studies","51 Physical Sciences","52 Psychology")
+
+fors <- fors %>% str_c('"', ., '"', collapse = ", ")
+ 
+#fors is 22 filters
+#so either 77 or 377 in each list of ids should be ok
+
+# Generate queries for each chunk
+queries <- id_chunks %>%
+    map(~ glue::glue('search publications where (researchers.id in [{.}]) and (research_org_country_names in ["Australia"]) and (category_for_2020.name in [{fors}]) return publications[basics+extras+concepts]'))
+
+
+forother_author_metrics_data <- map(queries, ~dimensionsR::dsApiRequest(query = ., token = token, verbose = T))
+
+readr::write_rds(forother_author_metrics_data, here::here(paste0("data/forother_author_metrics_data_",Sys.Date(),".rds")))
+
+forother_author_metrics_data <- forother_author_metrics_data %>%
+    map(.,~.x %>%
+            #purrr::flatten() %>%
+            magrittr::extract("data") %>% 
+            #unlist() %>% 
+            enframe() %>% 
+            unnest() %>%
+            unnest_wider(value, names_sep = "_")) %>%
+    bind_rows() 
+
+forother_author_metrics_data <- forother_author_metrics_data %>%
+  dplyr::rename_with(~stringr::str_remove(., "value_"))
+
+readr::write_rds(forother_author_metrics_data, here::here(paste0("data/forother_author_metrics_dataframe_",Sys.Date(),".rds")))
+
+
+forother_cut <- forother_author_metrics_data %>% 
+  mutate(row_index = row_number()) %>%
+  #select(researchers, times_cited) %>%
+  unnest_longer(researchers) %>%
+  mutate(author_id = map_chr(researchers, "id")) %>%
+  dplyr::filter(author_id %in% for39_author_metrics_data$id) %>%
+  mutate(times_cited = as.numeric(unlist(times_cited))) %>%
+  select(row_index, author_id, times_cited, altmetric, relative_citation_ratio) %>%
+  group_by(author_id) %>%
+  summarize(
+    count = dplyr::n_distinct(row_index),  # Number of unique rows per id
+    citations_total = sum(times_cited, na.rm = TRUE),  # Total citations
+    altmetric_total = sum(altmetric, na.rm=T),
+    altmetric_any = sum(!is.na(altmetric), na.rm=T),
+    relative_citation_ratio = list(relative_citation_ratio),
+    citation_list = list(times_cited),
+    h_index = {
+      sorted_citations <- sort(times_cited, decreasing = TRUE)
+      sum(sorted_citations >= seq_along(sorted_citations))
+    },
+    .groups = "drop"
+  ) %>%
+  ungroup() %>%
+    rename_with(~ paste0(.x, "_non39"), .cols = c("count", "citations_total", "altmetric_total", "altmetric_any", "relative_citation_ratio", "h_index", "citation_list"))
+
+forother_cut <- for39_author_metrics_data %>%
+  left_join(forother_cut, by=c("id" = "author_id"))
+
+forother_cut <- forother_cut %>%
+    rename(author_id = id) %>%
+    group_by(author_id) %>%
+    mutate(
+      all_citations = list(c(unlist(citation_list), unlist(citation_list_non39))),
+      h_index_overall = {
+            sorted_citations <- sort(unlist(all_citations), decreasing = TRUE)
+            sum(sorted_citations >= seq_along(sorted_citations), na.rm=T)
+        }
+    ) %>% 
+  ungroup()
+
+# forother_cut <- forother_cut %>%
+#   mutate(h_index_overall = )
+
+readr::write_rds(forother_cut, here::here(paste0("data/forcombined_author_metrics_dataframe_",Sys.Date(),".rds")))
+
+} else {
+  
+forother_author_metrics_data <- readr::read_rds(paste0(got_file_other))
+
+got_file_otherdf <- list.files(here::here("data/"), full.names = TRUE) %>%
+  .[grep("forcombined_author_metrics_dataframe_", .)] %>%
+  fs::file_info() %>%
+  arrange(desc(modification_time)) %>%
+  slice(1) %>%
+  {if (nrow(.) == 1) .[['path']] else FALSE}
+
+forcombined_author_metrics_dataframe <- readr::read_rds(paste0(got_file_otherdf))
+  
+}
+
+
+```
+
+
+```{r }
+
+
+library(ggplot2)
+
+midpoint <- sum(forother_cut$h_index_overall, na.rm=T)/length(na.omit(forother_cut$h_index_overall))
+
+forother_cut %>% 
+  mutate(h_higher = ifelse(h_index > h_index_non39, "for39_h_higher", "other_h_higher")) %>%
+  ggplot(., aes(x = h_index, y = h_index_non39)) +
+    geom_point(aes(color = as.numeric(h_index_overall))) +
+    scale_size_area(max_size = 5) +  # Adjust maximum size
+    geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
+    labs(
+        title = "Relationship Between Field-Specific and Other H-Index",
+        x = "FoR 39 H-index",
+        y = "Other FoRs H-index",
+        color = "Overall H-index"
+    ) +
+    scale_color_gradient2() +
+    theme_minimal() +
+    theme(legend.position = "right")
+
+forother_cut %>% 
+  select(
+    total_publications,count,count_non39, altmetric_total,altmetric_any,altmetric_total_non39, altmetric_any_non39, h_index,h_index_non39,h_index_overall,for39_ratio,citations_total,citations_total_non39
+    ) %>%
+  map(psych::describe)
+
+
+
+```
+

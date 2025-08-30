@@ -1,0 +1,103 @@
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: inline
+---
+
+In this one we:
+
+1. Conduct a search in dimensions, then click 'analytical views' https://app.dimensions.ai/analytics/publication/author/aggregated?or_facet_for=80010&or_facet_research_org_country=AU&api:aggr_research_org_country=AU
+2. Go to https://app.dimensions.ai/analytics/publication/for/aggregated
+3. Select 'Researchers' 
+4. Manually or programmatically scroll down till no more researchers show up (sigh)
+5. Save the page, or/and 'save table' 
+
+```{r setup}
+
+# Load required library
+library(purrr)
+library(stringr)
+library(magrittr)
+library(dplyr)
+library(tidyr)
+library(tibble)
+
+# The top 1000 authors takes us to authors with total publications of 17, which is still quite high. 
+#data <- readr::read_csv(here::here("data/Dimensions-Researcher-2024-12-03_22-40-06.csv"), skip = 1) 
+
+  
+```
+
+
+```{r loadhtml}
+
+if(!file.exists(here::here("data/FOR39_html.rds"))){
+  
+library(rvest)
+
+# Parse HTML
+html <- rvest::read_html(here::here("data/FOR39_Australia_researchers_2024_12_04.html"))
+
+library(rvest)
+library(dplyr)
+library(stringr)
+
+# Extract rows directly without lapply/map overhead
+rows <- html %>%
+  html_elements('div[data-bt="list-row"].sc-gJWpzt.cUlppp')
+
+#you need to manually extract the class names
+header <- html %>%
+  rvest::html_element('div[data-bt="list"]') %>%
+  xml2::xml_child(1) %>%
+  xml2::xml_child(., 1)
+
+name_div <- 'button[data-bt="context-menu-hook"]'
+pub_div <- 'div.sc-gaaA-Do.sc-jdrZxJ.eWJKvl.hVgHmD'
+org_div <- 'span.sc-lhKJKZ'
+url_div <- 'a[href*="/discover/publication"]'
+
+# Parse data more efficiently
+result <- rows %>%
+   map_dfr(~ {
+        # Extract Name
+        name <- .x %>% 
+            html_element(name_div) %>% 
+            html_text(trim = TRUE)
+        
+        # Extract Organization and Country
+        org_country <- .x %>% 
+            html_element(org_div) %>% 
+            html_text(trim = TRUE)
+        
+        # Extract URL
+        url <- .x %>% 
+            html_element(url_div) %>% 
+            html_attr("href")
+        
+        # Extract Publication, Citation, and Mean Citations
+        pub_data <- .x %>%
+            html_elements(pub_div) %>%
+            html_text(trim = TRUE)
+        
+        tibble(
+            Name = name,
+            URL = url,
+            Organization_Country = org_country,
+            Publications = as.integer(gsub(",", "", pub_data[1])),
+            Citations = as.numeric(gsub(",", "", pub_data[2])),
+            Mean_Citations = as.numeric(gsub(",", "", pub_data[3])),
+            Researcher_ID = str_extract(url, "(?<=facet_researcher=)[^&]+")
+        )
+    })
+
+
+readr::write_rds(result, here::here("data/FOR39_html.rds"))
+} else{
+  
+  result <- readr::read_rds(here::here("data/FOR39_html.rds"))
+}
+
+
+```

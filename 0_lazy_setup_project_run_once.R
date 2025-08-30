@@ -1,6 +1,6 @@
-dir <- "C:\\Users\\125295_admin\\My Drive (simon.knight@uts.edu.au)\\research projects\\r projects\\creds_bibliometrics"
+dir <- "C:\\Users\\research projects\\r projects\\NAME"
 
-usethis::create_from_github("sjgknight/CREDS_project", dir)
+usethis::create_from_github("sjgknight/NAME_project", dir)
 
 gitignore::gi_write_gitignore(gitignore::gi_fetch_templates("r", "python"), gitignore_file = paste0(dir,".gitignore"))
 

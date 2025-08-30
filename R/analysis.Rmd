@@ -1,0 +1,395 @@
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: inline
+---
+
+
+
+```{r setup}
+
+pacman::p_load(tidyverse)
+
+got_file_other <- list.files(here::here("data/"), full.names = TRUE) %>%
+  .[grep("forother_author_metrics_data", .)] %>%
+  fs::file_info() %>%
+  arrange(desc(modification_time)) %>%
+  slice(1) %>%
+  {if (nrow(.) == 1) .[['path']] else FALSE}
+
+
+got_file_otherdf <- list.files(here::here("data/"), full.names = TRUE) %>%
+  .[grep("forcombined_author_metrics_dataframe_", .)] %>%
+  fs::file_info() %>%
+  arrange(desc(modification_time)) %>%
+  slice(1) %>%
+  {if (nrow(.) == 1) .[['path']] else FALSE}
+
+
+```
+
+```{r data}
+
+for39_authors <- readr::read_rds(here::here("data/for39_authorsdf.rds"))
+
+for39_authors <- for39_authors %>%
+  group_by(researcher_id) %>%
+  summarise(
+    is_edu = any(is_edu == TRUE, na.rm = TRUE),
+    for39_corresponding = sum(corresponding == TRUE, na.rm = TRUE)
+  ) 
+
+forcombined_author_metrics_dataframe <- readr::read_rds(paste0(got_file_otherdf))
+
+forcombined_author_metrics_dataframe <- forcombined_author_metrics_dataframe %>%
+  left_join(for39_authors, by=c("author_id" = "researcher_id"))
+
+rm(for39_authors)
+
+
+```
+
+```{r groups}
+# add grouping features
+# Everyone
+# Active
+# More than 5 pubs
+# More then 5 edu pubs
+# Seems to have an edu affiliation
+# Then for the subset I got overall v edu. Box plot& tabulate. 
+
+forcombined_author_metrics_dataframe <- forcombined_author_metrics_dataframe %>%
+  mutate(
+    ever_active = total_publications>=5,
+    ever_active_for39 = count>=5,
+    active = (total_publications>=5 & last_publication_year > 2021),
+    active_for39 = (count>=5 & last_publication_year >2021),
+    active_notinfor39 = (total_publications>= 5 & count<6 & last_publication_year > 2021)
+  ) %>%
+  mutate(
+    for39_ratio_group = cut(for39_ratio, breaks = quantile(for39_ratio, probs = 0:4 / 4, na.rm = TRUE), include.lowest = TRUE, labels = c("Q1", "Q2", "Q3", "Q4")),
+    career_length_group = cut(career_length, breaks = quantile(career_length, probs = 0:4 / 4, na.rm = TRUE), include.lowest = TRUE, labels = c("Q1", "Q2", "Q3", "Q4")),
+      career_length_group_activeall = case_when(
+      active == TRUE ~ cut(
+        career_length,
+        breaks = quantile(career_length[active == TRUE], probs = 0:4 / 4, na.rm = TRUE),
+        include.lowest = TRUE,
+        labels = c("Q1", "Q2", "Q3", "Q4")
+      ),
+      TRUE ~ NA_character_  # Assign NA for non-active researchers
+    ),
+      career_length_group_activefor39 = case_when(
+      active_for39 == TRUE ~ cut(
+        career_length,
+        breaks = quantile(career_length[active_for39 == TRUE], probs = 0:4 / 4, na.rm = TRUE),
+        include.lowest = TRUE,
+        labels = c("Q1", "Q2", "Q3", "Q4")
+      ),
+      TRUE ~ NA_character_  # Assign NA for non-active researchers
+    ),
+  )
+
+
+forcombined_author_metrics_dataframe <- forcombined_author_metrics_dataframe %>%
+  rowwise() %>%
+  mutate(across(
+        everything(),
+        ~ ifelse(any(is.null(.), is.null(unlist(.)), is.na(unlist(.)), length(.)==0, length(unlist(.))==0, unlist(.)==""), 
+        NA, 
+        .)))  %>% 
+  ungroup()
+
+# outcome variables
+#controls_continuous <- c("for39_ratio", "career_length")
+
+controls_nominal <- c("ever_active", "ever_active_for39", "active", "active_for39", "active_notinfor39", "for39_ratio_group", "career_length_group", "career_length_group_activefor39", "career_length_group_activeall")
+outcomes_continuous <- c("total_publications", "count", "count_non39", "citations_total","citations_total_non39","all_citations", "relative_citation_ratio","relative_citation_ratio_non39", "altmetric_total","altmetric_total_non39", "h_index", "h_index_non39", "h_index_overall","for39_corresponding", "career_length")
+outcomes_binary <- c("altmetric_any", "altmetric_any_non39")
+  
+```
+
+
+```{r analysis}
+# With thanks to chatGPT
+
+# Function to compute descriptive statistics
+compute_statistics <- function(df, group_var, outcome_var) {
+  df %>%
+    group_by(across(all_of(group_var))) %>%
+    summarise(
+      mean = mean(as.numeric(unlist(.data[[outcome_var]])), na.rm = TRUE),
+      median = median(as.numeric(unlist(.data[[outcome_var]])), na.rm = TRUE),
+      sd = sd(as.numeric(unlist(.data[[outcome_var]])), na.rm = TRUE),
+      count = n(),
+      .groups = "drop"
+    )%>%
+    mutate(
+      factor = paste0(group_var, " == ", as.character(!!sym(group_var))) # Label the factor
+    )
+}
+
+generate_grouped_stats <- function(df, controls, outcomes) {
+  map_dfr(
+    outcomes,
+    function(outcome_var) {
+      map_dfr(
+        controls,
+        function(control_var) {
+          compute_statistics(df, control_var, outcome_var)
+        },
+        .id = "control_var"
+      ) %>%
+      mutate(outcome_var = outcome_var) # Add outcome variable name
+    }
+  )
+}
+
+# Step 3: Apply the function to your data
+grouped_stats <- generate_grouped_stats(
+  forcombined_author_metrics_dataframe,
+  controls_nominal,
+  outcomes_continuous
+)
+
+# Step 4: Reshape the output to wide format
+final_table <- grouped_stats %>%
+  select(factor, outcome_var, mean, median, sd, count) %>%
+  pivot_wider(
+    names_from = outcome_var,
+    values_from = c(mean, median, sd, count),
+    names_glue = "{outcome_var}_{.value}" # Format column names
+  )
+
+
+# Generate descriptive statistics and boxplots for each outcome variable
+generate_descriptive_stats_and_plots <- function(df, controls, outcomes, is_binary = FALSE) {
+  results <- map(outcomes, function(outcome_var) {
+    # Compute descriptive statistics
+    stats <- map_dfr(controls, ~ compute_statistics(df, .x, outcome_var), .id = "group_var")
+    
+    # Generate boxplot if not binary
+    if (!is_binary) {
+      plots <- map(controls, function(control_var) {
+        ggplot(df, aes(x = !!sym(control_var), y = !!sym(outcome_var), fill = !!sym(control_var))) +
+          geom_boxplot(outlier.shape = NA) +
+          geom_jitter(width = 0.2, alpha = 0.5, color = "black", size = 1) +
+          labs(
+            title = paste("Boxplot of", outcome_var, "by", control_var),
+            x = control_var,
+            y = outcome_var
+          ) +
+          theme_minimal()
+      })
+      return(list(statistics = stats, plots = plots))
+    } else {
+      return(list(statistics = stats))
+    }
+  })
+  names(results) <- outcomes
+  return(results)
+}
+
+
+# Binary outcomes
+binary_results <- generate_descriptive_stats_and_plots(
+  forcombined_author_metrics_dataframe,
+  controls_binary,
+  outcomes_binary,
+  is_binary = TRUE
+)
+
+
+```
+
+```{r output}
+
+final_table %>% 
+  select(factor, starts_with("career_length")) %>% 
+  View()
+
+final_table %>% 
+  filter(stringr::str_detect(factor,"career_length")) %>% 
+  View()
+
+h_by_career_lengths <- final_table %>%
+    select(factor, starts_with("career_length"), starts_with("h_index")) %>% 
+    dplyr::filter(stringr::str_detect(factor,"career_length_group_activefor39")) %>% 
+    select(-grep("_count", names(.), value = TRUE)[-1]) %>% 
+    relocate(factor,first(grep("_count", names(.), value = TRUE))) %>%
+    mutate(factor = stringr::str_replace_all(string = factor, pattern="career_length_group_activefor39 == ", replacement=""))
+
+h_by_career_lengths %>% 
+    flextable::as_flextable() 
+
+
+albion <- "2012 analysis of 194 professors and 217 associate professors indicating a median H-index of 11 and 6 respectively (Albion, 2012)"
+
+merga <- "2020 analysis of 397 professors with median h-index of 30 (with Q1-4 quartiles 43, 30, 21, 1) (Merga et al., 2020)."
+
+
+hplots <- forcombined_author_metrics_dataframe %>%
+    filter(active_for39==TRUE) %>%
+    select(starts_with("career_length_group_activefor39"), starts_with("h_index"),career_length) 
+
+
+long_data <- hplots %>%
+  pivot_longer(
+    cols = c(h_index, h_index_non39, h_index_overall),
+    names_to = "metric_type",
+    values_to = "value"
+  ) %>% 
+  na.omit()
+
+
+pacman::p_load(gghalves)
+
+
+
+```
+
+```{r make-chart}
+
+# Calculate n and median by career length group
+
+# Create a vector of custom labels for x-axis
+x_labels <- h_by_career_lengths %>%
+  select(factor, career_length_count, career_length_median) %>%
+  mutate(label = glue::glue("{factor}<br><span style='font-size:7pt'>(n = {career_length_count};<br>Median = {career_length_median})</span>")) %>%
+  pull(label)
+
+x_labels <- h_by_career_lengths %>%
+  select(factor, career_length_count, career_length_median) %>%
+  mutate(label = glue::glue("{factor}<br><span style='font-size:7pt'>(n = {career_length_count})")) %>%
+  pull(label)
+
+
+hplotoutput <- long_data %>%
+    ggplot(aes(x = career_length_group_activefor39, y = value, col = metric_type)) +
+    # Add a violin plot for overall distribution
+    geom_violin(
+        data = filter(long_data, metric_type == "h_index_overall"),
+        aes(fill = metric_type),
+        draw_quantiles = c(0.5),
+        alpha = 0.3,
+        scale = "width",
+        color = "black" # Make median line visible
+    ) +
+    # Add half boxplots for within and non39
+    geom_half_boxplot(
+        data = filter(long_data, metric_type == "h_index"),
+        aes(color = metric_type),
+        outlier.size = .6,
+        center=T,
+        side = "l",
+        width = 0.3
+    ) +
+    geom_half_boxplot(
+        data = filter(long_data, metric_type == "h_index_non39"),
+        aes(color = metric_type),
+        outlier.size = .6,
+        center=T,
+        side = "r",
+        width = 0.3
+    ) +
+    # Add the mean as a diamond to each boxplot
+    stat_summary(
+        data = filter(long_data, metric_type == "h_index"),
+        fun = mean,
+        geom = "point",
+        shape = 9, # cross shape
+        size = 1,
+        color = "coral1",
+        position = position_nudge(x = -0.075) # Align with left half-boxplot
+    ) +
+    stat_summary(
+        data = filter(long_data, metric_type == "h_index_non39"),
+        fun = mean,
+        geom = "point",
+        shape = 9, # cross shape
+        size = 1,
+        color = "coral1",
+        position = position_nudge(x = 0.075) # Align with right half-boxplot
+    ) +
+    # Add a horizontal line for Q3 and Q4 only
+    geom_segment(
+        aes(x = 2.5, xend = 4.5, y = 30, yend = 30),
+        linetype = "dashed",
+        color = "gray40",
+        size = 0.5
+    ) +
+    annotate(
+        "text",
+        x = 4.5,
+        y = 34,
+        label = "(1)",
+        color = "gray40",
+        size = 2.5,
+        hjust = 0.5
+    ) +
+    # Add a horizontal line for Q3 and Q4 only
+    geom_segment(
+        aes(x = 2.5, xend = 3.5, y = 6, yend = 6),
+        linetype = "dashed",
+        color = "gray40",
+        size = 0.5
+    ) +
+    geom_segment(
+        aes(x = 3.5, xend = 4.5, y = 11, yend = 11),
+        linetype = "dashed",
+        color = "gray40",
+        size = 0.5
+    ) +
+    geom_segment(
+        aes(x = 3.5, xend = 3.5, y = 6, yend = 11),
+        linetype = "F1",
+        color = "gray80",
+        size = 0.5
+    ) +
+    annotate(
+        "text",
+        x = 4.5,
+        y = 15,
+        label = "(2)",
+        color = "gray40",
+        size = 2.5,
+        hjust = 0.5
+    ) +
+    # Titles and labels
+    labs(
+        title = "H-Index Distributions by Career Length",
+        x = "Career Length Quartile",
+        y = "H-Index Value",
+        color = "Metric Type",
+        fill = "Metric Type"
+    ) +
+    scale_fill_manual(
+        values = c("h_index_overall" = "gray70"),
+        labels = c("Overall Distribution")
+    ) +
+    scale_color_manual(
+        values = c(
+            "h_index" = "#007f7f", # Teal
+            "h_index_non39" = "#b8860b" # Gold
+        ),
+        labels = c("Within field outputs", "Out-of-field-outputs", "Mean (Diamond)")
+    ) +
+    theme_bw() + 
+    theme(
+        legend.title = element_blank(),
+        axis.text.x = ggtext::element_markdown(),
+        plot.caption = ggtext::element_textbox_simple(hjust = 0, vjust=1,size = 7),
+        plot.caption.position = "plot",
+        legend.position = "bottom") + # set the left align here 
+    labs(caption = glue::glue("Plot compares H-index distributions of Australian authors of education publications by career length group, based on education publications alone (within-field, left boxplots), non-education publications (out-of-field, right boxplots), and overall h-index (violin plots).<br>Outliers are points beyond 1.5 times the IQR. Seven Q3 and two Q4 values >= 100 are trimmed for readability.  <br>**Notes:** (1) {merga};<br>(2-3) {albion}")) +
+    scale_x_discrete(labels = x_labels)
+
+
+
+hplotoutput <- hplotoutput +
+    coord_cartesian(ylim = c(0, 100)) 
+
+ggsave(here::here("output/hindex.png"), hplotoutput, height = 150, width = 150, units="mm")
+
+```
+
